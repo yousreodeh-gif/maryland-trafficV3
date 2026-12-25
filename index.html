@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maryland traffic trends</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;700&display=swap">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+body{margin:0;font:14px Overpass,Arial,sans-serif;background:#eef1f0;color:#14231d}
+header{background:#00593f;color:#fff;padding:10px 16px;border-bottom:5px solid #f4c20d}
+h1{margin:0;font-size:22px}h2{margin:0 0 8px;font-size:16px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;padding:10px 16px;background:#fff;align-items:center}
+input,select,button{font:inherit;padding:5px}
+main{display:grid;gap:14px;padding:14px;grid-template-columns:repeat(auto-fit,minmax(min(460px,100%),1fr))}
+section{background:#fff;padding:12px;min-width:0;overflow-x:auto}
+.wide{grid-column:1/-1}#map{height:520px}
+table{width:100%;border-collapse:collapse}td,th{padding:3px 6px;text-align:right}
+td:first-child,th:first-child{text-align:left}
+.light{filter:grayscale(1) brightness(1.08)}.dark{filter:grayscale(1) invert(1) brightness(.85)}
+.pin div{width:22px;height:22px;border-radius:50%;background:#fff;border:2px solid;display:grid;place-items:center;font-size:12px}
+.pin .work div{border-radius:3px;transform:rotate(45deg)}.pin .work span{transform:rotate(-45deg)}
+#legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;align-items:center}
+.ramp{display:inline-block;width:120px;height:10px;background:linear-gradient(90deg,#313695,#00b7eb,#3fbf3f,#ffe100,#d7191c)}
+#clock td{height:18px;text-align:center;font-size:11px}
+</style>
+</head>
+<body>
+<header><h1>Maryland traffic trends</h1><span id="status">Loading…</span></header>
+<div class="bar">
+  <select id="kind"><option value="incidents">Incidents</option><option value="closures">Closures</option></select>
+  <label>From <input type="datetime-local" id="from"></label>
+  <label>To <input type="datetime-local" id="to"></label>
+  <button data-days="1">24 hours</button><button data-days="7">7 days</button><button data-days="30">30 days</button><button data-days="365">1 year</button>
+  <select id="county"></select>
+  <select id="code"><option value="">All event types</option><option value="2">Road incidents</option><option value="255">Disabled vehicles</option><option value="249">Signals and other actions</option><option value="253">Weather</option><option value="254">Safety messages</option></select>
+</div>
+<main>
+  <section class="wide"><h2>Where events started</h2><div id="map"></div><div id="legend"></div></section>
+  <section class="wide"><h2>Events over time</h2><canvas id="trend" height="70"></canvas></section>
+  <section><h2>Incident types over time</h2><canvas id="types" height="150"></canvas></section>
+  <section><h2>County change from the previous period</h2><table id="counties"></table></section>
+  <section class="wide"><h2>Busiest hours of the week</h2><table id="clock"></table></section>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? 'Unknown').replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+const tile = (url, attribution, className = '') => L.tileLayer(url, {attribution, className, maxZoom: 19});
+const osm = '© OpenStreetMap contributors', osmURL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const bases = {
+  'Light': tile(osmURL, osm, 'light'),
+  'Dark': tile(osmURL, osm, 'dark'),
+  'Streets': tile('https://tile.openstreetmap.org/{z}/{x}/{y}.png', osm),
+  'Satellite': tile('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagery © Esri')
+};
+const map = L.map('map', {preferCanvas: true, layers: [bases.Light]}).setView([39.0, -76.8], 8);
+const heat = L.heatLayer([], {radius: 18, blur: 18, minOpacity: 0.35,
+  gradient: {0.1: '#313695', 0.3: '#00b7eb', 0.5: '#3fbf3f', 0.75: '#ffe100', 1: '#d7191c'}}).addTo(map);
+const points = L.layerGroup().addTo(map);
+L.control.layers(bases, {'Heatmap': heat, 'Symbols (newest 1,500)': points}, {collapsed: false}).addTo(map);
+
+// [symbol, colour, legend label, test]
+const SYMBOLS = [
+  ['✚', '#d7191c', 'Injury or fatal', r => /injur|fatal/i.test(r.incident_type)],
+  ['💥', '#e66100', 'Property damage', r => /property/i.test(r.incident_type)],
+  ['🔥', '#a50f15', 'Fire', r => /fire/i.test(r.incident_type)],
+  ['🪨', '#6b4f2a', 'Debris', r => /debris/i.test(r.incident_type)],
+  ['🚗', '#1f6fb2', 'Disabled vehicle', r => r.type_code == 255 || /disabled/i.test(r.incident_type)],
+  ['🌧', '#4a7fa5', 'Weather', r => r.type_code == 253 || /weather/i.test(r.incident_type)],
+  ['🚦', '#00593f', 'Signal or action', r => r.type_code == 249],
+  ['📢', '#7b4fa3', 'Safety message', r => r.type_code == 254],
+  ['❗', '#555555', 'Other', () => true]
+];
+const CLOSURES = [
+  ['⛔', '#d7191c', 'All traffic lanes closed'],
+  ['🚧', '#e66100', 'Some traffic lanes closed'],
+  ['🚧', '#8a8f8c', 'Shoulder or ramp only']
+];
+function symbol(r, kind) {
+  if (kind === 'incidents') return SYMBOLS.find(x => x[3](r));
+  const n = r.lanes_closed_count || 0;
+  return CLOSURES[n && n >= r.lanes_total ? 0 : n ? 1 : 2];
+}
+const icon = ([mark, color], kind) => L.divIcon({className: 'pin', iconSize: [26, 26],
+  html: `<span class="${kind === 'closures' ? 'work' : ''}"><div style="border-color:${color};color:${color}"><span>${mark}</span></div></span>`});
+
+// Colour scale follows what is in view, so sparse data (closures) still shows contrast
+let heatRows = [];
+function scaleHeat() {
+  const cells = {}, view = map.getBounds().pad(0.1);
+  heatRows.forEach(p => {
+    if (!view.contains(p)) return;
+    const q = map.latLngToContainerPoint(p), key = `${Math.floor(q.x / 18)},${Math.floor(q.y / 18)}`;
+    cells[key] = (cells[key] || 0) + 1;
+  });
+  const v = Object.values(cells).sort((a, b) => a - b);
+  heat.setOptions({maxZoom: map.getZoom(), max: Math.max(2, v[Math.floor(v.length * 0.95)] || 2)});
+}
+map.on('moveend', scaleHeat);
+
+const cache = {}, charts = {};
+let index, run = 0;
+async function getJSON(path) {
+  const r = await fetch(path, {cache: 'no-store'});
+  if (!r.ok) throw new Error(`Could not read ${path}`);
+  return r.json();
+}
+const local = d => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+function preset(days) {
+  const now = new Date();
+  $('to').value = local(now);
+  $('from').value = local(new Date(now - days * 864e5));
+  update();
+}
+function count(rows, key) {
+  const out = {};
+  rows.forEach(r => { const k = key(r); out[k] = (out[k] || 0) + 1; });
+  return out;
+}
+function draw(id, type, labels, datasets, stacked) {
+  charts[id]?.destroy();
+  charts[id] = new Chart($(id), {type, data: {labels, datasets},
+    options: {animation: false, plugins: {legend: {display: datasets.length > 1}},
+      scales: {x: {stacked}, y: {stacked, beginAtZero: true}}}});
+}
+
+async function update() {
+  const mine = ++run;
+  try {
+    const kind = $('kind').value, from = new Date($('from').value), to = new Date($('to').value);
+    if (!(from < to)) throw new Error('Choose a From time that is earlier than the To time.');
+    const before = new Date(from - (to - from));   // start of the previous period
+    const months = index.months[kind].filter(m => m >= local(before).slice(0, 7) && m <= local(to).slice(0, 7));
+    const files = await Promise.all(months.map(m => cache[kind + m] ??= getJSON(`data/${kind}/${m}.json`)));
+    if (mine !== run) return;
+    const code = kind === 'incidents' ? $('code').value : '';
+    $('code').disabled = kind !== 'incidents';
+    const all = files.flat().map(r => ({...r, t: new Date(r.start_time || r.created_time)}))
+      .filter(r => (!$('county').value || r.county === $('county').value) && (!code || r.type_code == code));
+    const now = all.filter(r => r.t >= from && r.t <= to).sort((a, b) => b.t - a.t);
+    const old = all.filter(r => r.t >= before && r.t < from);
+    $('status').textContent = `${now.length.toLocaleString()} ${kind} in this period. Data exported ${new Date(index.updated).toLocaleString()}.`;
+
+    const placed = now.filter(r => r.latitude && r.longitude);
+    heatRows = placed.map(r => [+r.latitude, +r.longitude]);
+    heat.setLatLngs(heatRows);
+    scaleHeat();
+    points.clearLayers();
+    placed.slice(0, 1500).forEach(r => L.marker([r.latitude, r.longitude], {icon: icon(symbol(r, kind), kind)})
+      .bindPopup(`<b>${esc(r.incident_type)}</b><br>${esc(r.event_name)}<br>${r.t.toLocaleString()}` +
+        (kind === 'closures' ? `<br>${esc(r.lanes_closed || 'Lane details not given')}` : '')).addTo(points));
+    $('legend').innerHTML = (kind === 'incidents' ? SYMBOLS : CLOSURES)
+      .map(x => `<span><b style="color:${x[1]}">${x[0]}</b> ${x[2]}</span>`).join('') +
+      '<span>Heat: fewer <i class="ramp"></i> more (relative to this view)</span>';
+
+    // Bucket by hour, day or month depending on how long the range is
+    const span = (to - from) / 864e5;
+    const bucket = d => local(d).slice(0, span <= 3 ? 13 : span <= 120 ? 10 : 7).replace('T', ' ');
+    const labels = [];
+    for (let d = new Date(from); d <= to; d.setHours(d.getHours() + 1))
+      if (labels.at(-1) !== bucket(d)) labels.push(bucket(d));
+    const totals = count(now, r => bucket(r.t));
+    draw('trend', 'line', labels, [{data: labels.map(l => totals[l] || 0), borderColor: '#00593f', pointRadius: 2}]);
+
+    const top = Object.entries(count(now, r => r.incident_type || 'Unknown')).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    const colors = ['#00593f', '#f4c20d', '#b3261e', '#1f6fb2', '#8a8f8c'];
+    draw('types', 'bar', labels, top.map(([name], i) => {
+      const c = count(now.filter(r => (r.incident_type || 'Unknown') === name), r => bucket(r.t));
+      return {label: name, data: labels.map(l => c[l] || 0), backgroundColor: colors[i]};
+    }), true);
+
+    const a = count(now, r => r.county || 'Unknown'), b = count(old, r => r.county || 'Unknown');
+    $('counties').innerHTML = '<tr><th>County</th><th>Now</th><th>Before</th><th>Change</th></tr>' +
+      Object.keys({...a, ...b}).sort((x, y) => (a[y] || 0) - (a[x] || 0)).map(k => {
+        const d = (a[k] || 0) - (b[k] || 0);
+        return `<tr><td>${esc(k)}</td><td>${a[k] || 0}</td><td>${b[k] || 0}</td><td style="color:${d > 0 ? '#b3261e' : '#00593f'}">${d > 0 ? '+' : ''}${d}</td></tr>`;
+      }).join('');
+
+    const h = count(now, r => `${r.t.getDay()}-${r.t.getHours()}`), max = Math.max(1, ...Object.values(h));
+    const hours = [...Array(24).keys()];
+    $('clock').innerHTML = `<tr><th>Day</th>${hours.map(x => `<th>${x}</th>`).join('')}</tr>` +
+      ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day, i) => `<tr><td>${day}</td>${hours.map(x => {
+        const n = h[`${i}-${x}`] || 0, s = n / max;
+        return `<td style="background:rgba(0,89,63,${s});color:${s > .5 ? '#fff' : '#14231d'}">${n || ''}</td>`;
+      }).join('')}</tr>`).join('');
+  } catch (e) { $('status').textContent = e.message; }
+}
+
+async function countyList() {
+  const rows = await getJSON(`data/${$('kind').value}/daily.json`);
+  const names = [...new Set(rows.map(r => r.county).filter(Boolean))].sort();
+  $('county').innerHTML = '<option value="">All counties</option>' + names.map(n => `<option>${esc(n)}</option>`).join('');
+}
+document.querySelectorAll('[data-days]').forEach(b => b.onclick = () => preset(+b.dataset.days));
+['from', 'to', 'county', 'code'].forEach(id => $(id).onchange = update);
+$('kind').onchange = async () => { await countyList(); update(); };
+getJSON('data/index.json').then(async i => { index = i; await countyList(); preset(7); })
+  .catch(e => $('status').textContent = `${e.message}. Run export.py, then open this page through the local web server.`);
+</script>
+</body>
+</html>
